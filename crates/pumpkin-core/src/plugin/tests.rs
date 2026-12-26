@@ -149,9 +149,169 @@ fn service_under_two_names_is_drained_once() {
     let registrations = Registrations {
         handlers: Vec::new(),
         services: services.take_owned("p"),
+        service_drops: Vec::new(),
         loaders: Vec::new(),
     };
     assert!(!registrations.in_use());
+}
+
+#[test]
+fn replacing_both_names_releases_the_service_outside_the_registry_lock() {
+    #[derive(pumpkin_macros::Event)]
+    struct Probe {
+        manager: Arc<PluginManager>,
+        sweep: Arc<SyncMutex<Option<Registrations>>>,
+    }
+
+    impl Drop for Probe {
+        fn drop(&mut self) {
+            let registrations = self.manager.take_registrations("p").now_or_never().unwrap();
+            assert!(registrations.in_use());
+            *self.sweep.lock().unwrap() = Some(registrations);
+        }
+    }
+
+    let loader = Arc::new(TestLoader::default());
+    let path = loader.add("p", ok(), ok());
+    let server = test_server(loader);
+    server.runtime.block_on(async {
+        let manager = &server.plugin_manager;
+        let id = manager.try_load_plugin(&server, &path).await.unwrap();
+        let context = manager.active_plugin_context("p").unwrap();
+        let sweep = Arc::new(SyncMutex::new(None));
+        let shared = Arc::new(Probe {
+            manager: manager.clone(),
+            sweep: sweep.clone(),
+        });
+        let weak = Arc::downgrade(&shared);
+        context.register_service("one", shared.clone()).await;
+        context.register_service("two", shared).await;
+        for name in ["one", "two", "three"] {
+            context.register_service(name, Arc::new(TestService)).await;
+        }
+        assert!(weak.upgrade().is_some());
+        drop(weak);
+        context
+            .register_service("four", Arc::new(TestService))
+            .await;
+        assert!(!sweep.lock().unwrap().take().unwrap().in_use());
+        manager.unload_loaded(&id).await.unwrap();
+    });
+}
+
+#[derive(pumpkin_macros::Event)]
+struct Dependent {
+    _service: Arc<dyn Payload>,
+}
+
+#[test]
+fn failed_load_releases_its_replaced_service_before_cleanup() {
+    let loader = Arc::new(TestLoader::default());
+    let path = loader.add(
+        "failed",
+        hook(|context| async move {
+            let b = Arc::new(TestService);
+            context.register_service("b", b.clone()).await;
+            context
+                .register_service("a", Arc::new(Dependent { _service: b }))
+                .await;
+            context.register_service("a", Arc::new(TestService)).await;
+            context.register_service("c", Arc::new(TestService)).await;
+            Err("failed".into())
+        }),
+        ok(),
+    );
+    let server = test_server(loader.clone());
+    server.runtime.block_on(async {
+        assert!(
+            server
+                .plugin_manager
+                .try_load_plugin(&server, &path)
+                .await
+                .is_err()
+        );
+        assert_eq!(loader.unloaded(), 1);
+    });
+}
+
+fn service_provider(loader: &TestLoader) -> PathBuf {
+    loader.add(
+        "provider",
+        hook(|context| async move {
+            context
+                .register_service("provider", Arc::new(TestService))
+                .await;
+            Ok(())
+        }),
+        ok(),
+    )
+}
+
+#[test]
+fn replacement_can_release_a_provider_during_on_load() {
+    let loader = Arc::new(TestLoader::default());
+    let provider = service_provider(&loader);
+    let consumer = loader.add(
+        "consumer",
+        hook(|context| async move {
+            let dependency = context
+                .get_service::<TestService>("provider")
+                .await
+                .unwrap();
+            context
+                .register_service(
+                    "a",
+                    Arc::new(Dependent {
+                        _service: dependency,
+                    }),
+                )
+                .await;
+            context.register_service("a", Arc::new(TestService)).await;
+            context.register_service("c", Arc::new(TestService)).await;
+            context
+                .plugin_manager
+                .unload_plugin("provider")
+                .await
+                .map_err(|e| e.to_string())
+        }),
+        ok(),
+    );
+    let server = test_server(loader);
+    server.runtime.block_on(async {
+        let manager = &server.plugin_manager;
+        manager.try_load_plugin(&server, &provider).await.unwrap();
+        manager.try_load_plugin(&server, &consumer).await.unwrap();
+    });
+}
+
+#[test]
+fn replacing_dependent_services_releases_the_provider() {
+    let loader = Arc::new(TestLoader::default());
+    let provider = service_provider(&loader);
+    let consumer = loader.add("consumer", ok(), ok());
+    let server = test_server(loader);
+    server.runtime.block_on(async {
+        let manager = &server.plugin_manager;
+        let id = manager.try_load_plugin(&server, &provider).await.unwrap();
+        manager.try_load_plugin(&server, &consumer).await.unwrap();
+        let context = manager.active_plugin_context("consumer").unwrap();
+        let dependency = context
+            .get_service::<TestService>("provider")
+            .await
+            .unwrap();
+        let b = Arc::new(Dependent {
+            _service: dependency,
+        });
+        context.register_service("b", b.clone()).await;
+        let a = Arc::new(Dependent { _service: b });
+        context.register_service("a", a.clone()).await;
+        for name in ["a", "b"] {
+            context.register_service(name, Arc::new(TestService)).await;
+        }
+        drop(a);
+        context.register_service("c", Arc::new(TestService)).await;
+        manager.unload_loaded(&id).await.unwrap();
+    });
 }
 
 #[test]

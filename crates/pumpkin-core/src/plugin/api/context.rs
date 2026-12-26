@@ -167,12 +167,26 @@ impl Context {
             owner: self.metadata.name.clone(),
             payload: service,
         };
+        let name = name.into();
         let mut services = self.plugin_manager.services.write().await;
-        // Checked under the sweep's lock: no insert can land after it
+        // Checked under the sweep's lock: no insert can land after it.
         if self.is_closed() {
             return;
         }
-        services.insert(name.into(), service);
+        let mut unused = services.take_unused();
+        let remaining = services.replaced.len();
+        services.insert(name, service);
+        drop(services);
+
+        // Each drop may release another retired service. Bound the passes by the
+        // original list so concurrent registrations cannot keep us here indefinitely.
+        for _ in 0..remaining {
+            if unused.is_empty() {
+                break;
+            }
+            drop(unused);
+            unused = self.plugin_manager.services.write().await.take_unused();
+        }
     }
 
     /// Admits these Java client versions for this plugin, replacing its earlier set.

@@ -64,7 +64,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Bump this whenever the public plugin API or any event layout changes in a way
 /// that makes old binary plugins incompatible.
-pub const PLUGIN_API_VERSION: u32 = 17;
+pub const PLUGIN_API_VERSION: u32 = 18;
 
 const PLUGIN_DIR: &str = "./plugins";
 // Older decisions were keyed by a declared name or a separate read of the path.
@@ -393,23 +393,37 @@ pub(crate) struct Services {
     active: HashMap<String, Service>,
     /// Off the map, still drained with their owner.
     replaced: Vec<Service>,
+    /// Unload must also wait for destructors running outside the registry lock.
+    dropping: HashMap<String, Arc<()>>,
 }
 
 impl Services {
     pub(crate) fn insert(&mut self, name: String, service: Service) {
-        // Only our count left: owner still loaded, safe to drop
-        // TODO: a holder with only a `Weak` can upgrade between this check and the drop
-        self.replaced
-            .retain(|old| Arc::strong_count(&old.payload) > 1);
         // The same registration again retires nothing, its copy would never be pruned
         let same = self.active.get(&name).is_some_and(|old| {
             old.owner == service.owner && Arc::ptr_eq(&old.payload, &service.payload)
         });
+        // Two retired aliases of one service would keep each other alive.
         if let Some(old) = self.active.insert(name, service)
             && !same
+            && !self.replaced.iter().any(|retired| {
+                retired.owner == old.owner && Arc::ptr_eq(&retired.payload, &old.payload)
+            })
         {
             self.replaced.push(old);
         }
+    }
+
+    fn take_unused(&mut self) -> Vec<(Service, Arc<()>)> {
+        self.replaced
+            // A weak handle could still be upgraded after a strong-count check.
+            .extract_if(.., |old| Arc::get_mut(&mut old.payload).is_some())
+            .map(|old| {
+                let guard = self.dropping.entry(old.owner.clone()).or_default();
+                // Tuple fields drop in order, keeping the guard through the destructor.
+                (old, guard.clone())
+            })
+            .collect()
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&Arc<dyn Payload>> {

@@ -20,6 +20,7 @@ use super::{
 pub(super) struct Registrations {
     pub(super) handlers: Vec<Arc<dyn DynEventHandler>>,
     pub(super) services: Vec<Arc<dyn Payload>>,
+    pub(super) service_drops: Vec<Arc<()>>,
     pub(super) loaders: Vec<Arc<dyn PluginLoader>>,
 }
 
@@ -30,12 +31,17 @@ impl Registrations {
     pub(super) fn in_use(&self) -> bool {
         self.handlers.iter().any(|h| Arc::strong_count(h) > 1)
             || self.services.iter().any(|s| Arc::strong_count(s) > 1)
+            || self
+                .service_drops
+                .iter()
+                .any(|guard| Arc::strong_count(guard) > 1)
             || self.loaders.iter().any(|l| Arc::strong_count(l) > 1)
     }
 
     pub(super) fn extend(&mut self, other: Self) {
         self.handlers.extend(other.handlers);
         self.services.extend(other.services);
+        self.service_drops.extend(other.service_drops);
         self.loaders.extend(other.loaders);
     }
 }
@@ -590,7 +596,11 @@ impl PluginManager {
         // Plain data, nothing to hold back for the library
         self.java_versions.unregister(source);
         self.bedrock_versions.unregister(source);
-        let services = self.services.write().await.take_owned(source);
+        let (services, service_drops) = {
+            let mut registry = self.services.write().await;
+            let drops = registry.dropping.remove(source).into_iter().collect();
+            (registry.take_owned(source), drops)
+        };
         let mut loaders = Vec::new();
         self.loaders.write().await.retain(|registered| {
             let keep = registered.owner.as_deref() != Some(source);
@@ -602,6 +612,7 @@ impl PluginManager {
         Registrations {
             handlers: self.unregister_handlers(source),
             services,
+            service_drops,
             loaders,
         }
     }
