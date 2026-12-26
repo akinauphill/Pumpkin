@@ -634,6 +634,29 @@ fn owner_of(loader: &TestLoader, child_loader: &Arc<TestLoader>) -> PathBuf {
 }
 
 #[test]
+fn hot_reload_uses_only_the_destination_of_a_rename() {
+    use super::reloading::changed_plugin_files;
+    use notify::{
+        Event, EventKind,
+        event::{ModifyKind, RenameMode},
+    };
+
+    let rename = |mode| Event::new(EventKind::Modify(ModifyKind::Name(mode)));
+    let from = PathBuf::from("plugins/staged.wasm");
+    let to = PathBuf::from("plugins/example.wasm");
+    let expected = [Path::new(PLUGIN_DIR).join("example.wasm")];
+    let both = rename(RenameMode::Both)
+        .add_path(from.clone())
+        .add_path(to.clone());
+    assert_eq!(changed_plugin_files(&both), expected);
+    assert!(changed_plugin_files(&rename(RenameMode::From).add_path(from)).is_empty());
+    assert_eq!(
+        changed_plugin_files(&rename(RenameMode::To).add_path(to)),
+        expected
+    );
+}
+
+#[test]
 fn hot_reloaded_owner_brings_its_children_back() {
     let loader = Arc::new(TestLoader::default());
     // One child loader per load of the owner

@@ -5,7 +5,10 @@ use std::{
     time::Duration,
 };
 
-use notify::{EventKind, RecursiveMode, Watcher, event::ModifyKind};
+use notify::{
+    EventKind, RecursiveMode, Watcher,
+    event::{ModifyKind, RenameMode},
+};
 use tracing::{debug, error, info, warn};
 
 use super::{ManagerError, PLUGIN_DIR, PluginManager, loader::LoaderError};
@@ -14,15 +17,20 @@ use crate::server::Server;
 /// Plugin files a watcher event wrote, spelled as the directory scan spells them. The watcher
 /// reports absolute paths, and a record from the startup scan would not match one.
 pub(super) fn changed_plugin_files(event: &notify::Event) -> Vec<PathBuf> {
-    // Windows reports a write as `ModifyKind::Any`
-    if !matches!(
-        event.kind,
-        EventKind::Modify(ModifyKind::Data(_) | ModifyKind::Any) | EventKind::Create(_)
-    ) {
-        return Vec::new();
-    }
-    event
-        .paths
+    let paths = match event.kind {
+        // Windows reports a write as `ModifyKind::Any`.
+        EventKind::Modify(
+            ModifyKind::Data(_) | ModifyKind::Any | ModifyKind::Name(RenameMode::To),
+        )
+        | EventKind::Create(_) => event.paths.as_slice(),
+        // A file replaced by rename may have no separate write event at its destination.
+        EventKind::Modify(ModifyKind::Name(RenameMode::Both)) => match event.paths.as_slice() {
+            [_, destination] => std::slice::from_ref(destination),
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    paths
         .iter()
         .filter(|path| path.extension().is_some_and(|ext| ext == "wasm"))
         // The watch is not recursive, so every file is directly in the plugin directory
